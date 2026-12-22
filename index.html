@@ -1191,7 +1191,10 @@
   let unResolutions = {};        // { armsLimit: bool, freeSea: bool }
   let unCooldown = 0;
   let worldChronicle = [];       // auto-generated named wars, treaties, land deals
-  let leases = [];               // [{ provId, owner, lessee, endYear, gold }]            // months until next vote             // [{ date, title, desc, quote }]               // provId -> { attacker, progress: 0..1 }         // [{ id, owner, x, y, w, h }] in screen pixels
+  let leases = [];
+  let subProvs = {};             // countryId -> { delaunay, cells: [{ idx, name, cx, cy, owner, eco, pop, fort, siege: 0, attacker: null }] }
+  let incomingDiploTimer = 85;   // days until next proactive AI negotiation
+  let selectedSubIdx = null;     // currently selected sub-province index               // [{ provId, owner, lessee, endYear, gold }]            // months until next vote             // [{ date, title, desc, quote }]               // provId -> { attacker, progress: 0..1 }         // [{ id, owner, x, y, w, h }] in screen pixels
   let chatHistory = {};          // countryId -> [{ from: 'me'|'them', tag, text, mood, effects, time }]
   let negTargetId = null;
   let negSending = false;
@@ -1271,6 +1274,104 @@
     let t = 0;
     for (const a of armies) if (a.owner === id) t += getTotalUnits(a);
     return t;
+  }
+
+
+  const REAL_PROV_NAMES = {
+    '704': ['Hà Nội','Hải Phòng','Quảng Ninh','Lào Cai','Thanh Hóa','Nghệ An','Huế','Đà Nẵng','Quy Nhơn','Nha Trang','Đà Lạt','TP.HCM','Cần Thơ','Cà Mau'],
+    '156': ['Bắc Kinh','Thiên Tân','Thượng Hải','Quảng Đông','Tứ Xuyên','Vân Nam','Hồ Nam','Hà Nam','Sơn Đông','Nội Mông','Tân Cương','Tây Tạng','Hắc Long Giang','Phúc Kiến'],
+    '643': ['Moscow','St. Petersburg','Kazan','Novosibirsk','Yekaterinburg','Vladivostok','Irkutsk','Rostov','Volgograd','Omsk','Krasnoyarsk','Samara','Murmansk','Sochi'],
+    '840': ['Washington','New York','California','Texas','Florida','Illinois','Ohio','Georgia','Michigan','Virginia','Colorado','Washington ST','Arizona','Nevada'],
+    '250': ['Paris','Lyon','Marseille','Bordeaux','Lille','Toulouse','Nantes','Strasbourg','Nice','Rennes','Montpellier','Dijon'],
+    '276': ['Berlin','Munich','Hamburg','Frankfurt','Cologne','Stuttgart','Dresden','Leipzig','Hanover','Bremen','Nuremberg','Dortmund'],
+    '826': ['London','Manchester','Birmingham','Edinburgh','Glasgow','Liverpool','Leeds','Bristol','Cardiff','Belfast','Oxford','York'],
+    '392': ['Tokyo','Osaka','Kyoto','Hokkaido','Nagoya','Fukuoka','Hiroshima','Sendai','Yokohama','Kobe','Sapporo','Okinawa'],
+    '356': ['New Delhi','Mumbai','Kolkata','Chennai','Bangalore','Hyderabad','Jaipur','Pune','Ahmedabad','Lucknow','Patna','Kochi'],
+    '616': ['Warsaw','Krakow','Gdansk','Wroclaw','Poznan','Lodz','Szczecin','Lublin','Katowice','Bydgoszcz'],
+    '724': ['Madrid','Barcelona','Seville','Valencia','Bilbao','Malaga','Zaragoza','Granada','Murcia','Cordoba'],
+    '380': ['Rome','Milan','Naples','Turin','Venice','Florence','Bologna','Palermo','Genoa','Verona'],
+    '764': ['Bangkok','Chiang Mai','Phuket','Pattaya','Khon Kaen','Hat Yai','Ayutthaya','Ubon','Korat','Krabi'],
+    '360': ['Jakarta','Surabaya','Bandung','Medan','Makassar','Semarang','Palembang','Bali','Yogyakarta','Balikpapan'],
+    '076': ['Brasília','São Paulo','Rio','Salvador','Fortaleza','Manaus','Curitiba','Recife','Belém','Porto Alegre','Goiânia','Campinas'],
+    '792': ['Ankara','Istanbul','Izmir','Antalya','Bursa','Adana','Konya','Gaziantep','Trabzon','Samsun'],
+    '818': ['Cairo','Alexandria','Giza','Luxor','Aswan','Suez','Port Said','Mansoura','Asyut','Tanta'],
+    '804': ['Kyiv','Kharkiv','Odesa','Lviv','Dnipro','Zaporizhzhia','Mykolaiv','Vinnytsia','Poltava','Chernihiv']
+  };
+  const DIR_NAMES = ['Bắc Trung tâm','Đông Bắc','Tây Bắc','Trung bộ','Đông','Tây','Nam Trung tâm','Đông Nam','Tây Nam','Duyên hải','Cao nguyên','Thủ phủ'];
+
+  function buildSubProvinces() {
+    subProvs = {};
+    if (typeof d3 === 'undefined' || !d3.Delaunay) return;
+    countryList.forEach(f => {
+      const id = String(f.id);
+      const pv = countries[id];
+      const p2d = basePaths[id];
+      if (!pv || !p2d) return;
+      const area = areas[id] || 0;
+      // Microstates / tiny islands stay 1 province naturally
+      if (area < 12) return;
+
+      // Target 10-14 provinces for medium/large countries!
+      const targetCnt = area > 900 ? 14 : (area > 250 ? 12 : 10);
+      const b = pathGen.bounds(f);
+      if (!b || !Number.isFinite(b[0][0]) || !Number.isFinite(b[1][0])) return;
+      const [x0, y0] = b[0], [x1, y1] = b[1];
+      const bw = Math.max(0.5, x1 - x0), bh = Math.max(0.5, y1 - y0);
+
+      // Temporarily use identity transform for exact point-in-country sampling
+      ctx.save();
+      ctx.setTransform(1, 0, 0, 1, 0, 0);
+      const rng = seededRand(parseInt(id, 10) * 1337 + 42);
+      const pts = [];
+      let tries = 0;
+      while (pts.length < targetCnt && tries < targetCnt * 45) {
+        tries++;
+        const px = x0 + rng() * bw;
+        const py = y0 + rng() * bh;
+        if (ctx.isPointInPath(p2d, px, py)) {
+          // Keep points nicely spaced
+          if (pts.every(q => Math.hypot(q[0] - px, q[1] - py) > Math.min(bw, bh) * 0.14 || tries > targetCnt * 22)) {
+            pts.push([px, py]);
+          }
+        }
+      }
+      ctx.restore();
+
+      if (pts.length < 2) return;
+      const delaunay = d3.Delaunay.from(pts);
+      const vor = delaunay.voronoi([x0 - 2, y0 - 2, x1 + 2, y1 + 2]);
+      const namePool = REAL_PROV_NAMES[id] || DIR_NAMES;
+
+      const cells = pts.map((pt, i) => {
+        const poly = vor.cellPolygon(i);
+        const cellPath = new Path2D();
+        if (poly && poly.length > 0) {
+          cellPath.moveTo(poly[0][0], poly[0][1]);
+          for (let k = 1; k < poly.length; k++) cellPath.lineTo(poly[k][0], poly[k][1]);
+          cellPath.closePath();
+        }
+        return {
+          idx: i,
+          name: namePool[i % namePool.length] + (i >= namePool.length ? ` ${i - namePool.length + 1}` : ''),
+          cx: pt[0],
+          cy: pt[1],
+          path: cellPath,
+          owner: pv.owner,
+          eco: Math.max(5, Math.round(pv.eco / pts.length)),
+          pop: Math.max(0.5, Number((pv.pop / pts.length).toFixed(1))),
+          fort: i === 0 ? (pv.buildings.fort || 0) : 0,
+          siege: 0,
+          attacker: null
+        };
+      });
+      subProvs[id] = { delaunay, cells };
+    });
+  }
+
+  function getCountryOwnedSubCount(countryId, ownerId) {
+    const sp = subProvs[countryId];
+    if (!sp) return countries[countryId]?.owner === ownerId ? 1 : 0;
+    return sp.cells.filter(c => c.owner === ownerId).length;
   }
 
   function getOwnedProvinces(id) {
@@ -1508,6 +1609,9 @@
     unCooldown = 0;
     worldChronicle = [];
     leases = [];
+    subProvs = {};
+    incomingDiploTimer = 65;
+    selectedSubIdx = null;
     nextArmyId = 1;
     nextWarId = 1;
 
@@ -1609,6 +1713,7 @@
     // Historical WW2 starting tensions or Vietnam classic setup
     updateTopHUD();
     renderWarStrip();
+    buildSubProvinces();
     if (pc) {
       selectCountry(pc.id);
       focusCountry(pc.id, 2.2);
@@ -1720,6 +1825,7 @@
         unResolutions,
         worldChronicle,
         leases,
+        subState: Object.fromEntries(Object.entries(subProvs).map(([cid, sp]) => [cid, sp.cells.map(cl => ({ owner: cl.owner, eco: cl.eco, pop: cl.pop, fort: cl.fort, name: cl.name }))])),
         chatHistory,
         geminiApiKey,
         nextArmyId, nextWarId
@@ -1748,6 +1854,16 @@
       unResolutions = p.unResolutions || { armsLimit: false, freeSea: false };
       worldChronicle = p.worldChronicle || [];
       leases = p.leases || [];
+      buildSubProvinces();
+      if (p.subState) {
+        for (const cid in p.subState) {
+          if (!subProvs[cid]) continue;
+          const saved = p.subState[cid];
+          saved.forEach((sc, i) => {
+            if (subProvs[cid].cells[i]) Object.assign(subProvs[cid].cells[i], sc);
+          });
+        }
+      }
       if (p.chatHistory) chatHistory = p.chatHistory;
       if (p.geminiApiKey) {
         geminiApiKey = p.geminiApiKey;
@@ -1852,6 +1968,13 @@
 
     // Check exact historical timeline events
     checkHistoricalEvents();
+
+    // Proactive AI negotiations sent TO the player!
+    incomingDiploTimer -= 1;
+    if (incomingDiploTimer <= 0 && document.getElementById('event-modal').classList.contains('hidden')) {
+      incomingDiploTimer = 95 + Math.floor(Math.random() * 90);
+      triggerIncomingAIDiplomacy();
+    }
 
     // Periodic random political event for player
     game.eventTimer -= 1;
@@ -2123,6 +2246,32 @@
       const rate = clamp(0.085 * (0.6 + Math.min(2.4, atkUnits / 3500)) / (1 + fortLv * 0.55), 0.03, 0.35);
       sg.progress += dt * rate;
       if (sg.progress >= 1) {
+        const sp = subProvs[loc];
+        if (sp) {
+          const enemyCells = sp.cells.filter(cl => cl.owner !== sg.attacker && isAtWar(sg.attacker, cl.owner));
+          if (enemyCells.length > 1) {
+            // Capture ONE sub-province at a time!
+            const targetCell = enemyCells[0];
+            const actor = countries[sg.attacker];
+            const effOwn = (actor && actor.overlord && countries[actor.overlord]?.alive) ? actor.overlord : sg.attacker;
+            targetCell.owner = effOwn;
+            const w = findWar(effOwn, prov.owner) || findWar(sg.attacker, prov.owner);
+            if (w) {
+              const g = Math.max(4, Math.round(36 / sp.cells.length));
+              if (w.atk === effOwn || w.atk === sg.attacker) w.scoreAtk = Math.min(100, w.scoreAtk + g);
+              else w.scoreDef = Math.min(100, w.scoreDef + g);
+            }
+            if (effOwn === game.playerId) {
+              toast(`🏳 Đã chiếm tỉnh ${targetCell.name} (${sp.cells.filter(c=>c.owner===effOwn).length}/${sp.cells.length} tỉnh ${prov.name})!`, '#4ade80');
+              SFX.click();
+            }
+            recordProvHistory(loc, 'occupy', `Chiếm tỉnh ${targetCell.name}`, `Quân ${countries[effOwn]?.name} chiếm thành công tỉnh ${targetCell.name} thuộc ${prov.name}.`, 0, `Mặt trận ${prov.name} đang nghiêng dần về phía ${countries[effOwn]?.name}.`);
+            sg.progress = 0; // reset timer for next province!
+            continue;
+          }
+          // Last province captured — occupy entire country!
+          sp.cells.forEach(cl => { cl.owner = (countries[sg.attacker]?.overlord && countries[countries[sg.attacker].overlord]?.alive) ? countries[sg.attacker].overlord : sg.attacker; });
+        }
         delete sieges[loc];
         occupyProvince(loc, sg.attacker);
       }
@@ -2360,6 +2509,7 @@
       const alliedHelp = (wc.allies || []).filter(aid => isAtWar(aid, loser) && countries[aid]?.alive && countries[aid]?.overlord !== winner);
       const allyShareCount = alliedHelp.length > 0 && loserProvs.length >= 3 ? Math.max(1, Math.floor(loserProvs.length * 0.30)) : 0;
       loserProvs.forEach((p, idx) => {
+        if (subProvs[p.id]) subProvs[p.id].cells.forEach(cl => { cl.owner = (allyShareCount > 0 && idx < allyShareCount) ? alliedHelp[idx % alliedHelp.length] : winner; });
         if (allyShareCount > 0 && idx < allyShareCount) {
           p.owner = alliedHelp[idx % alliedHelp.length];
         } else {
@@ -2995,7 +3145,11 @@
     document.getElementById('cp-flag').style.background = owner.color;
     document.getElementById('cp-flag').textContent = owner.code;
     document.getElementById('cp-name').textContent = prov.name + (prov.owner !== prov.id ? ` (${owner.name})` : '');
-    document.getElementById('cp-sub').textContent = `Thủ đô: ${prov.cap} • ${GOV_TYPES[owner.gov].name}`;
+    const spInfo = subProvs[id];
+    const subCell = (spInfo && selectedSubIdx !== null && spInfo.cells[selectedSubIdx]) ? spInfo.cells[selectedSubIdx] : null;
+    document.getElementById('cp-sub').textContent = subCell
+      ? `Tỉnh: ${subCell.name} (${spInfo.cells.length} tỉnh) • ${GOV_TYPES[countries[subCell.owner]?.gov || owner.gov].name}`
+      : `Thủ đô: ${prov.cap} • ${spInfo ? spInfo.cells.length : 1} tỉnh • ${GOV_TYPES[owner.gov].name}`;
 
     const hereArmies = armies.filter(a => a.loc === id && getTotalUnits(a) > 0);
     const myArmyHere = hereArmies.find(a => a.owner === game.playerId);
@@ -3841,6 +3995,29 @@
       ctx.fillStyle = getCountryFill(prov);
       ctx.fill(p2d);
 
+      // Draw crisp multi-province internal borders & individual occupation colors (AoH3 style!)
+      const sp = subProvs[id];
+      if (sp && view.k >= 1.15) {
+        ctx.save();
+        ctx.clip(p2d);
+        for (let ci = 0; ci < sp.cells.length; ci++) {
+          const cl = sp.cells[ci];
+          if (cl.owner !== prov.owner) {
+            const cOwn = countries[cl.owner];
+            ctx.fillStyle = cOwn ? cOwn.color : '#888';
+            ctx.fill(cl.path);
+          }
+          if (id === game.selectedId && ci === selectedSubIdx) {
+            ctx.fillStyle = 'rgba(255,245,180,0.28)';
+            ctx.fill(cl.path);
+          }
+          ctx.strokeStyle = 'rgba(10,16,24,0.38)';
+          ctx.lineWidth = 0.45 / view.k;
+          ctx.stroke(cl.path);
+        }
+        ctx.restore();
+      }
+
       // Highlight occupied, hovered, or selected
       if (prov.owner !== prov.id) {
         ctx.fillStyle = 'rgba(255,255,255,0.12)';
@@ -4109,6 +4286,12 @@
       return;
     }
 
+    // Detect exact sub-province clicked inside country
+    selectedSubIdx = null;
+    if (subProvs[hit]) {
+      const [wx, wy] = screenToWorld(sx, sy);
+      selectedSubIdx = subProvs[hit].delaunay.find(wx, wy);
+    }
     SFX.click();
     selectCountry(hit);
   });
@@ -4942,6 +5125,84 @@ Hãy viết câu trả lời ngoại giao nhập vai, chân thật, sắc sảo 
     } catch {}
     document.getElementById('neg-api-status').textContent = geminiApiKey ? 'Chế độ: Gemini API (đã lưu)' : 'Chế độ: AI Nội bộ';
   });
+
+
+  function triggerIncomingAIDiplomacy() {
+    const me = countries[game.playerId];
+    if (!me || !me.alive) return;
+    const pool = Object.values(countries).filter(x => x.alive && x.id !== me.id && x.owner === x.id);
+    if (!pool.length) return;
+    const sender = pool[Math.floor(Math.random() * pool.length)];
+    const rel = getRelation(me.id, sender.id);
+    const allied = me.allies.includes(sender.id);
+    const war = findWar(me.id, sender.id);
+    const timeStr = `${String(game.dom).padStart(2,'0')}/${String(game.month).padStart(2,'0')}/${game.year}`;
+
+    let kind = 'gift';
+    if (war && getWarScoreFor(war, me.id) >= 25) kind = 'peace';
+    else if (!allied && !war && rel >= 25) kind = 'alliance';
+    else if (!war && rel <= -25 && getNationUnits(sender.id) > getNationUnits(me.id) * 0.9) kind = 'warning';
+    else if (!war && sender.gold < 110 && rel >= 0) kind = 'aid';
+    else kind = 'gift';
+
+    game.paused = true;
+    SFX.peace();
+    const box = document.getElementById('event-modal');
+    const title = document.getElementById('ev-title');
+    const sub = document.getElementById('ev-sub');
+    const body = document.getElementById('ev-body');
+    const foot = document.getElementById('ev-foot');
+    sub.textContent = `Thông điệp ngoại giao đến • ${timeStr}`;
+
+    const logChat = (tag, txt) => {
+      if (!chatHistory[sender.id]) chatHistory[sender.id] = [];
+      chatHistory[sender.id].push({ from: 'them', tag, text: txt, mood: 'Chủ động liên hệ', effects: [], time: timeStr });
+    };
+
+    if (kind === 'gift') {
+      const amt = 50 + Math.floor(Math.random() * 65);
+      title.textContent = `🎁 ${sender.name} chủ động gửi quà hữu nghị!`;
+      body.innerHTML = `<p style="font-size:13px;line-height:1.55;">Chính phủ <strong>${sender.name}</strong> vừa cử đặc sứ mang tới <strong>${amt} Vàng</strong> nhằm bày tỏ thiện chí và củng cố quan hệ với <strong>${me.name}</strong>.</p>`;
+      logChat('gửi quà', `Chúng tôi trân trọng gửi tặng ${amt} Vàng để thắt chặt tình hữu nghị với ${me.name}!`);
+      foot.innerHTML = `<button class="action-btn primary" id="id-ok">Đón nhận (+${amt}V, +14 Quan hệ)</button><button class="action-btn" id="id-chat">💬 Mở Đàm phán</button>`;
+      document.getElementById('id-ok').onclick = () => { me.gold += amt; setRelation(me.id, sender.id, rel + 14); SFX.coin(); closeEventModal(); game.paused = false; updateTopHUD(); };
+      document.getElementById('id-chat').onclick = () => { me.gold += amt; setRelation(me.id, sender.id, rel + 14); closeEventModal(); openNegotiation(sender.id); };
+    } else if (kind === 'alliance') {
+      title.textContent = `🛡️ ${sender.name} đề nghị ký Liên minh!`;
+      body.innerHTML = `<p style="font-size:13px;line-height:1.55;">Trước tình hình thế giới nhiều biến động, <strong>${sender.name}</strong> chủ động đề nghị ký Hiệp ước Liên minh phòng thủ cùng <strong>${me.name}</strong>.</p>`;
+      logChat('đề nghị', `Hai nước chúng ta có nhiều lợi ích chung. ${sender.name} trân trọng mời ${me.name} ký liên minh!`);
+      foot.innerHTML = `<button class="action-btn good" id="id-yes">Đồng ý Liên minh</button><button class="action-btn" id="id-no">Từ chối</button>`;
+      document.getElementById('id-yes').onclick = () => { me.allies.push(sender.id); sender.allies.push(me.id); setRelation(me.id, sender.id, rel + 15); toast(`🛡️ Đã ký liên minh với ${sender.name}!`, '#4ade80'); closeEventModal(); game.paused = false; updateTopHUD(); };
+      document.getElementById('id-no').onclick = () => { setRelation(me.id, sender.id, rel - 8); closeEventModal(); game.paused = false; };
+    } else if (kind === 'aid') {
+      const ask = 60;
+      title.textContent = `💰 ${sender.name} xin viện trợ kinh tế!`;
+      body.innerHTML = `<p style="font-size:13px;line-height:1.55;">Ngân khố của <strong>${sender.name}</strong> đang gặp khó khăn. Họ khẩn thiết đề nghị <strong>${me.name}</strong> hỗ trợ <strong>${ask} Vàng</strong>.</p>`;
+      logChat('yêu cầu', `Kho bạc ${sender.name} đang cạn kiệt, rất mong quý quốc viện trợ ${ask} Vàng!`);
+      foot.innerHTML = `<button class="action-btn good" id="id-yes" ${me.gold<ask?'disabled':''}>Hỗ trợ ${ask}V (+22 QH, +10 Uy tín)</button><button class="action-btn" id="id-no">Từ chối (−10 QH)</button>`;
+      document.getElementById('id-yes').onclick = () => { me.gold -= ask; sender.gold += ask; me.legacy += 10; setRelation(me.id, sender.id, rel + 22); toast(`Đã viện trợ ${ask}V cho ${sender.name}!`, '#4ade80'); closeEventModal(); game.paused = false; updateTopHUD(); };
+      document.getElementById('id-no').onclick = () => { setRelation(me.id, sender.id, rel - 10); closeEventModal(); game.paused = false; };
+    } else if (kind === 'peace') {
+      title.textContent = `🕊️ ${sender.name} chủ động cầu hòa!`;
+      body.innerHTML = `<p style="font-size:13px;line-height:1.55;">Nhận thấy khó xoay chuyển tình thế, <strong>${sender.name}</strong> gửi đặc sứ đề nghị ký hòa bình kèm bồi thường chiến tranh.</p>`;
+      logChat('đề nghị', `Chiến sự đã gây quá nhiều tổn thất. ${sender.name} đề nghị đàm phán hòa bình ngay lập tức!`);
+      foot.innerHTML = `<button class="action-btn primary" id="id-yes">Nhận bồi thường & Hòa bình</button><button class="action-btn danger" id="id-no">Tiếp tục đánh!</button>`;
+      document.getElementById('id-yes').onclick = () => { makePeace(war.id, 'reparations', me.id); closeEventModal(); game.paused = false; };
+      document.getElementById('id-no').onclick = () => { closeEventModal(); game.paused = false; };
+    } else {
+      title.textContent = `⚠️ ${sender.name} gửi tối hậu thư cảnh báo!`;
+      body.innerHTML = `<p style="font-size:13px;line-height:1.55;"><strong>${sender.name}</strong> bày tỏ thái độ cứng rắn trước sự bành trướng của <strong>${me.name}</strong> và yêu cầu nộp <strong>50 Vàng</strong> để giữ hòa khí biên giới.</p>`;
+      logChat('cảnh báo', `Hãy kiềm chế ngay hành động của các ngươi và nộp 50 Vàng nếu muốn tránh xung đột!`);
+      foot.innerHTML = `<button class="action-btn" id="id-pay" ${me.gold<50?'disabled':''}>Nhượng bộ (50V)</button><button class="action-btn danger" id="id-defy">Đáp trả cứng rắn (+Uy tín, dễ chiến tranh!)</button>`;
+      document.getElementById('id-pay').onclick = () => { me.gold -= 50; sender.gold += 50; setRelation(me.id, sender.id, rel + 15); closeEventModal(); game.paused = false; updateTopHUD(); };
+      document.getElementById('id-defy').onclick = () => {
+        me.legacy += 12; setRelation(me.id, sender.id, rel - 25);
+        if (Math.random() < 0.45 && !sender.truces[me.id]) declareWar(sender.id, me.id);
+        closeEventModal(); game.paused = false; updateTopHUD();
+      };
+    }
+    box.classList.remove('hidden');
+  }
 
   window.addEventListener('resize', resizeCanvas);
   window.onload = loadMap;
