@@ -1,0 +1,19 @@
+{
+  "name": "Kỷ Nguyên Lịch Sử 2D",
+  "short_name": "Kỷ Nguyên 2D",
+  "description": "Game đại chiến lược 2D lấy cảm hứng từ Age of History 3 — bản đồ thế giới thực, kinh tế, chính trị, ngoại giao, tình báo, báo chí & lịch sử.",
+  "start_url": "./index.html",
+  "display": "fullscreen",
+  "orientation": "landscape",
+  "background_color": "#0b1622",
+  "theme_color": "#d8ae56",
+  "lang": "vi",
+  "icons": [
+    {
+      "src": "icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}
