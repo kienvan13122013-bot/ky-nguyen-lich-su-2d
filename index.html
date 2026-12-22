@@ -557,6 +557,18 @@
   .forecast-list { margin: 4px 0 0 18px; padding: 0; font-size: 11.5px; line-height: 1.55; color: #26231d; }
   .forecast-list li { margin-bottom: 4px; }
 
+
+  @keyframes inboxPulse {
+    0%, 100% { box-shadow: 0 0 0 0 rgba(242,207,126,0.55); }
+    50% { box-shadow: 0 0 0 6px rgba(242,207,126,0); }
+  }
+  .inbox-btn-unread {
+    border-color: var(--gold-bright) !important;
+    background: rgba(216,174,86,0.22) !important;
+    color: var(--gold-bright) !important;
+    animation: inboxPulse 1.6s infinite;
+  }
+
 </style>
 </head>
 <body>
@@ -620,6 +632,7 @@
       <button class="spd-btn" data-speed="5">5x</button>
     </div>
 
+    <button class="icon-btn" id="btn-inbox" title="Hộp thư ngoại giao" style="gap:3px;min-width:40px;">📩<span id="inbox-count" style="font-size:10px;font-weight:800;">0</span></button>
     <button class="icon-btn" id="btn-landscape" title="Chế độ nằm ngang / Toàn màn hình">📱↔</button>
     <button class="icon-btn" id="btn-save" title="Lưu trò chơi">💾</button>
     <button class="icon-btn" id="btn-mute" title="Bật/Tắt âm thanh">🔊</button>
@@ -1193,7 +1206,8 @@
   let worldChronicle = [];       // auto-generated named wars, treaties, land deals
   let leases = [];
   let subProvs = {};             // countryId -> { delaunay, cells: [{ idx, name, cx, cy, owner, eco, pop, fort, siege: 0, attacker: null }] }
-  let incomingDiploTimer = 85;   // days until next proactive AI negotiation
+  let incomingDiploTimer = 85;
+  let diploInbox = [];           // non-blocking incoming diplomatic letters   // days until next proactive AI negotiation
   let selectedSubIdx = null;     // currently selected sub-province index               // [{ provId, owner, lessee, endYear, gold }]            // months until next vote             // [{ date, title, desc, quote }]               // provId -> { attacker, progress: 0..1 }         // [{ id, owner, x, y, w, h }] in screen pixels
   let chatHistory = {};          // countryId -> [{ from: 'me'|'them', tag, text, mood, effects, time }]
   let negTargetId = null;
@@ -1338,6 +1352,28 @@
       ctx.restore();
 
       if (pts.length < 2) return;
+      // 2 rounds of Lloyd Relaxation so provinces look balanced, clean & organic!
+      ctx.save();
+      ctx.setTransform(1, 0, 0, 1, 0, 0);
+      for (let relax = 0; relax < 2; relax++) {
+        const dTmp = d3.Delaunay.from(pts);
+        const vTmp = dTmp.voronoi([x0 - 2, y0 - 2, x1 + 2, y1 + 2]);
+        for (let i = 0; i < pts.length; i++) {
+          const poly = vTmp.cellPolygon(i);
+          if (!poly || poly.length < 3) continue;
+          let sx = 0, sy = 0, cnt = 0;
+          for (let k = 0; k < poly.length - 1; k++) {
+            const vx = clamp(poly[k][0], x0, x1), vy = clamp(poly[k][1], y0, y1);
+            sx += vx; sy += vy; cnt++;
+          }
+          if (cnt > 0) {
+            const nx = sx / cnt, ny = sy / cnt;
+            if (ctx.isPointInPath(p2d, nx, ny)) pts[i] = [nx, ny];
+          }
+        }
+      }
+      ctx.restore();
+
       const delaunay = d3.Delaunay.from(pts);
       const vor = delaunay.voronoi([x0 - 2, y0 - 2, x1 + 2, y1 + 2]);
       const namePool = REAL_PROV_NAMES[id] || DIR_NAMES;
@@ -1611,6 +1647,8 @@
     leases = [];
     subProvs = {};
     incomingDiploTimer = 65;
+    diploInbox = [];
+    updateInboxBadge();
     selectedSubIdx = null;
     nextArmyId = 1;
     nextWarId = 1;
@@ -2251,6 +2289,9 @@
           const enemyCells = sp.cells.filter(cl => cl.owner !== sg.attacker && isAtWar(sg.attacker, cl.owner));
           if (enemyCells.length > 1) {
             // Capture ONE sub-province at a time!
+            // Pick enemy province closest to the attacker's capital / centroid so frontline expands naturally!
+            const refPos = centroids[sg.attacker] || [500, 260];
+            enemyCells.sort((c1, c2) => Math.hypot(c1.cx - refPos[0], c1.cy - refPos[1]) - Math.hypot(c2.cx - refPos[0], c2.cy - refPos[1]));
             const targetCell = enemyCells[0];
             const actor = countries[sg.attacker];
             const effOwn = (actor && actor.overlord && countries[actor.overlord]?.alive) ? actor.overlord : sg.attacker;
@@ -3045,6 +3086,13 @@
       </div>
       <div style="display:flex;flex-direction:column;gap:7px;">
         ${(w.terms && !w.terms.enforced) ? `<button class="action-btn danger" id="pc-enforce" ${score < 50 ? 'disabled' : ''}>📜 Thi hành Thư tuyên chiến (cần ≥ +50%): ${w.terms.goldTribute ? fmtInt(w.terms.goldTribute)+'V' : ''}${w.terms.forceWarTarget ? ' + Ép đánh '+countries[w.terms.forceWarTarget]?.name : ''}</button>` : ''}
+        ${(() => {
+          const occList = (subProvs[otherId] ? subProvs[otherId].cells.filter(cl => cl.owner === game.playerId) : []);
+          if (occList.length > 0 && occList.length < (subProvs[otherId]?.cells.length || 99)) {
+            return `<button class="action-btn primary" id="pc-demand-occ" ${score < 18 ? 'disabled' : ''}>🗺️ Đòi ${occList.length} tỉnh đang chiếm đóng (cần ≥ +18%)</button>`;
+          }
+          return '';
+        })()}
         <button class="action-btn" id="pc-white">🕊️ Hòa bình trắng (luôn sẵn sàng)</button>
         <button class="action-btn good" id="pc-rep" ${score < 20 ? 'disabled' : ''}>💰 Bồi thường chiến tranh (cần ≥ +20%)</button>
         <button class="action-btn" id="pc-trib" ${score < 32 ? 'disabled' : ''}>🪙 Bắt Triều cống (cần ≥ +32%)</button>
@@ -3058,6 +3106,19 @@
     const foot = document.getElementById('ev-foot');
     foot.innerHTML = `<button class="action-btn" id="pc-close">Đóng</button>`;
     document.getElementById('pc-close').onclick = closeEventModal;
+    const demBtn = document.getElementById('pc-demand-occ');
+    if (demBtn) {
+      demBtn.onclick = () => {
+        const sp = subProvs[otherId];
+        const keptCount = sp ? sp.cells.filter(cl => cl.owner === game.playerId).length : 0;
+        addChronicle('treaty', `Hiệp ước cắt đất ${other.name} (${game.year})`, `${countries[game.playerId].name} chính thức giữ ${keptCount} tỉnh đã chiếm đóng từ ${other.name}.`);
+        recordProvHistory(otherId, 'treaty', `Cắt ${keptCount} tỉnh cho ${countries[game.playerId].name}`, `Hòa ước ký kết, các tỉnh bị chiếm giữ chính thức chuyển giao chủ quyền.`, 0, `Một bước tiến chiến lược không cần sáp nhập toàn bộ.`);
+        publishNews('Hòa ước', `${countries[game.playerId].name} ký hòa ước đòi ${keptCount} tỉnh từ ${other.name}!`, `Các tỉnh đang bị chiếm đóng đã chính thức được hợp thức hóa trong bản đồ mới.`, `Chuyên gia địa chính trị: "Cách đàm phán khôn ngoan giúp giảm phẫn nộ quốc tế."`, 'victory');
+        toast(`🗺️ Đã ký hòa ước và giữ chính thức ${keptCount} tỉnh từ ${other.name}!`, '#4ade80');
+        makePeace(warId, 'white', game.playerId);
+        closeEventModal();
+      };
+    }
     const enfBtn = document.getElementById('pc-enforce');
     if (enfBtn) {
       enfBtn.onclick = () => {
@@ -5127,6 +5188,14 @@ Hãy viết câu trả lời ngoại giao nhập vai, chân thật, sắc sảo 
   });
 
 
+  function updateInboxBadge() {
+    const cntEl = document.getElementById('inbox-count');
+    const btn = document.getElementById('btn-inbox');
+    if (!cntEl || !btn) return;
+    cntEl.textContent = diploInbox.length;
+    btn.classList.toggle('inbox-btn-unread', diploInbox.length > 0);
+  }
+
   function triggerIncomingAIDiplomacy() {
     const me = countries[game.playerId];
     if (!me || !me.alive) return;
@@ -5138,71 +5207,89 @@ Hãy viết câu trả lời ngoại giao nhập vai, chân thật, sắc sảo 
     const war = findWar(me.id, sender.id);
     const timeStr = `${String(game.dom).padStart(2,'0')}/${String(game.month).padStart(2,'0')}/${game.year}`;
 
-    let kind = 'gift';
-    if (war && getWarScoreFor(war, me.id) >= 25) kind = 'peace';
-    else if (!allied && !war && rel >= 25) kind = 'alliance';
-    else if (!war && rel <= -25 && getNationUnits(sender.id) > getNationUnits(me.id) * 0.9) kind = 'warning';
-    else if (!war && sender.gold < 110 && rel >= 0) kind = 'aid';
-    else kind = 'gift';
-
-    game.paused = true;
-    SFX.peace();
-    const box = document.getElementById('event-modal');
-    const title = document.getElementById('ev-title');
-    const sub = document.getElementById('ev-sub');
-    const body = document.getElementById('ev-body');
-    const foot = document.getElementById('ev-foot');
-    sub.textContent = `Thông điệp ngoại giao đến • ${timeStr}`;
-
-    const logChat = (tag, txt) => {
-      if (!chatHistory[sender.id]) chatHistory[sender.id] = [];
-      chatHistory[sender.id].push({ from: 'them', tag, text: txt, mood: 'Chủ động liên hệ', effects: [], time: timeStr });
-    };
-
-    if (kind === 'gift') {
-      const amt = 50 + Math.floor(Math.random() * 65);
-      title.textContent = `🎁 ${sender.name} chủ động gửi quà hữu nghị!`;
-      body.innerHTML = `<p style="font-size:13px;line-height:1.55;">Chính phủ <strong>${sender.name}</strong> vừa cử đặc sứ mang tới <strong>${amt} Vàng</strong> nhằm bày tỏ thiện chí và củng cố quan hệ với <strong>${me.name}</strong>.</p>`;
-      logChat('gửi quà', `Chúng tôi trân trọng gửi tặng ${amt} Vàng để thắt chặt tình hữu nghị với ${me.name}!`);
-      foot.innerHTML = `<button class="action-btn primary" id="id-ok">Đón nhận (+${amt}V, +14 Quan hệ)</button><button class="action-btn" id="id-chat">💬 Mở Đàm phán</button>`;
-      document.getElementById('id-ok').onclick = () => { me.gold += amt; setRelation(me.id, sender.id, rel + 14); SFX.coin(); closeEventModal(); game.paused = false; updateTopHUD(); };
-      document.getElementById('id-chat').onclick = () => { me.gold += amt; setRelation(me.id, sender.id, rel + 14); closeEventModal(); openNegotiation(sender.id); };
-    } else if (kind === 'alliance') {
-      title.textContent = `🛡️ ${sender.name} đề nghị ký Liên minh!`;
-      body.innerHTML = `<p style="font-size:13px;line-height:1.55;">Trước tình hình thế giới nhiều biến động, <strong>${sender.name}</strong> chủ động đề nghị ký Hiệp ước Liên minh phòng thủ cùng <strong>${me.name}</strong>.</p>`;
-      logChat('đề nghị', `Hai nước chúng ta có nhiều lợi ích chung. ${sender.name} trân trọng mời ${me.name} ký liên minh!`);
-      foot.innerHTML = `<button class="action-btn good" id="id-yes">Đồng ý Liên minh</button><button class="action-btn" id="id-no">Từ chối</button>`;
-      document.getElementById('id-yes').onclick = () => { me.allies.push(sender.id); sender.allies.push(me.id); setRelation(me.id, sender.id, rel + 15); toast(`🛡️ Đã ký liên minh với ${sender.name}!`, '#4ade80'); closeEventModal(); game.paused = false; updateTopHUD(); };
-      document.getElementById('id-no').onclick = () => { setRelation(me.id, sender.id, rel - 8); closeEventModal(); game.paused = false; };
-    } else if (kind === 'aid') {
-      const ask = 60;
-      title.textContent = `💰 ${sender.name} xin viện trợ kinh tế!`;
-      body.innerHTML = `<p style="font-size:13px;line-height:1.55;">Ngân khố của <strong>${sender.name}</strong> đang gặp khó khăn. Họ khẩn thiết đề nghị <strong>${me.name}</strong> hỗ trợ <strong>${ask} Vàng</strong>.</p>`;
-      logChat('yêu cầu', `Kho bạc ${sender.name} đang cạn kiệt, rất mong quý quốc viện trợ ${ask} Vàng!`);
-      foot.innerHTML = `<button class="action-btn good" id="id-yes" ${me.gold<ask?'disabled':''}>Hỗ trợ ${ask}V (+22 QH, +10 Uy tín)</button><button class="action-btn" id="id-no">Từ chối (−10 QH)</button>`;
-      document.getElementById('id-yes').onclick = () => { me.gold -= ask; sender.gold += ask; me.legacy += 10; setRelation(me.id, sender.id, rel + 22); toast(`Đã viện trợ ${ask}V cho ${sender.name}!`, '#4ade80'); closeEventModal(); game.paused = false; updateTopHUD(); };
-      document.getElementById('id-no').onclick = () => { setRelation(me.id, sender.id, rel - 10); closeEventModal(); game.paused = false; };
-    } else if (kind === 'peace') {
-      title.textContent = `🕊️ ${sender.name} chủ động cầu hòa!`;
-      body.innerHTML = `<p style="font-size:13px;line-height:1.55;">Nhận thấy khó xoay chuyển tình thế, <strong>${sender.name}</strong> gửi đặc sứ đề nghị ký hòa bình kèm bồi thường chiến tranh.</p>`;
-      logChat('đề nghị', `Chiến sự đã gây quá nhiều tổn thất. ${sender.name} đề nghị đàm phán hòa bình ngay lập tức!`);
-      foot.innerHTML = `<button class="action-btn primary" id="id-yes">Nhận bồi thường & Hòa bình</button><button class="action-btn danger" id="id-no">Tiếp tục đánh!</button>`;
-      document.getElementById('id-yes').onclick = () => { makePeace(war.id, 'reparations', me.id); closeEventModal(); game.paused = false; };
-      document.getElementById('id-no').onclick = () => { closeEventModal(); game.paused = false; };
+    let kind = 'gift', amt = 60, headline = '', text = '';
+    if (war && getWarScoreFor(war, me.id) >= 25) {
+      kind = 'peace';
+      headline = `🕊️ ${sender.name} cầu hòa`;
+      text = `Chiến sự đã gây quá nhiều tổn thất. ${sender.name} đề nghị ký hòa bình kèm bồi thường chiến tranh.`;
+    } else if (!allied && !war && rel >= 25) {
+      kind = 'alliance';
+      headline = `🛡️ ${sender.name} mời ký Liên minh`;
+      text = `Trước tình hình thế giới nhiều biến động, ${sender.name} đề nghị ký Hiệp ước Liên minh phòng thủ cùng ${me.name}.`;
+    } else if (!war && rel <= -25 && getNationUnits(sender.id) > getNationUnits(me.id) * 0.9) {
+      kind = 'warning'; amt = 50;
+      headline = `⚠️ ${sender.name} gửi cảnh báo`;
+      text = `${sender.name} yêu cầu ${me.name} kiềm chế bành trướng và nộp 50 Vàng để giữ hòa khí biên giới.`;
+    } else if (!war && sender.gold < 110 && rel >= 0) {
+      kind = 'aid'; amt = 60;
+      headline = `💰 ${sender.name} xin viện trợ`;
+      text = `Ngân khố của ${sender.name} đang cạn kiệt, mong quý quốc hỗ trợ ${amt} Vàng.`;
     } else {
-      title.textContent = `⚠️ ${sender.name} gửi tối hậu thư cảnh báo!`;
-      body.innerHTML = `<p style="font-size:13px;line-height:1.55;"><strong>${sender.name}</strong> bày tỏ thái độ cứng rắn trước sự bành trướng của <strong>${me.name}</strong> và yêu cầu nộp <strong>50 Vàng</strong> để giữ hòa khí biên giới.</p>`;
-      logChat('cảnh báo', `Hãy kiềm chế ngay hành động của các ngươi và nộp 50 Vàng nếu muốn tránh xung đột!`);
-      foot.innerHTML = `<button class="action-btn" id="id-pay" ${me.gold<50?'disabled':''}>Nhượng bộ (50V)</button><button class="action-btn danger" id="id-defy">Đáp trả cứng rắn (+Uy tín, dễ chiến tranh!)</button>`;
-      document.getElementById('id-pay').onclick = () => { me.gold -= 50; sender.gold += 50; setRelation(me.id, sender.id, rel + 15); closeEventModal(); game.paused = false; updateTopHUD(); };
-      document.getElementById('id-defy').onclick = () => {
-        me.legacy += 12; setRelation(me.id, sender.id, rel - 25);
-        if (Math.random() < 0.45 && !sender.truces[me.id]) declareWar(sender.id, me.id);
-        closeEventModal(); game.paused = false; updateTopHUD();
-      };
+      kind = 'gift'; amt = 50 + Math.floor(Math.random() * 65);
+      headline = `🎁 ${sender.name} gửi quà hữu nghị`;
+      text = `${sender.name} cử đặc sứ mang tới ${amt} Vàng nhằm củng cố quan hệ với ${me.name}.`;
     }
-    box.classList.remove('hidden');
+
+    diploInbox.unshift({ id: Date.now() + Math.random(), senderId: sender.id, kind, amt, headline, text, time: timeStr });
+    if (diploInbox.length > 15) diploInbox.pop();
+    if (!chatHistory[sender.id]) chatHistory[sender.id] = [];
+    chatHistory[sender.id].push({ from: 'them', tag: kind, text, mood: 'Chủ động liên hệ', effects: [], time: timeStr });
+    updateInboxBadge();
+    toast(`📩 Thư mới từ ${sender.name}! Bấm nút 📩 trên thanh trên cùng để xem.`, '#f2cf7e');
   }
+
+  function openInboxModal() {
+    SFX.unlock(); SFX.click();
+    document.getElementById('ev-title').textContent = `📩 Hộp thư Ngoại giao (${diploInbox.length})`;
+    document.getElementById('ev-sub').textContent = 'Trò chơi không tự tạm dừng — bạn xử lý thư bất cứ lúc nào rảnh tay';
+    const body = document.getElementById('ev-body');
+    if (diploInbox.length === 0) {
+      body.innerHTML = `<p style="font-size:12px;color:var(--muted);">Hộp thư trống. Khi các quốc gia khác gửi quà, đề nghị liên minh, xin viện trợ hay cảnh báo, thư sẽ xuất hiện ở đây.</p>`;
+    } else {
+      body.innerHTML = diploInbox.map(m => {
+        const sdr = countries[m.senderId];
+        return `<div class="card">
+          <div class="card-title"><span>${m.headline}</span><span style="font-size:10px;color:var(--muted);">${m.time}</span></div>
+          <div class="card-desc" style="color:var(--text);margin-bottom:6px;">${m.text}</div>
+          <div class="btn-row">
+            <button class="action-btn primary" data-inb-yes="${m.id}">${m.kind==='gift'?'Nhận quà':(m.kind==='warning'?'Nhượng bộ':'Đồng ý')}</button>
+            <button class="action-btn" data-inb-chat="${m.id}">💬 Đàm phán</button>
+            <button class="action-btn" data-inb-no="${m.id}">Từ chối / Bỏ qua</button>
+          </div>
+        </div>`;
+      }).join('');
+    }
+    document.getElementById('ev-foot').innerHTML = `<button class="action-btn" id="inb-close">Đóng</button>`;
+    document.getElementById('inb-close').onclick = closeEventModal;
+
+    body.querySelectorAll('[data-inb-yes]').forEach(btn => btn.onclick = () => {
+      const idx = diploInbox.findIndex(x => String(x.id) === btn.dataset.inbYes);
+      if (idx === -1) return;
+      const m = diploInbox.splice(idx, 1)[0];
+      const me = countries[game.playerId], sdr = countries[m.senderId];
+      if (me && sdr) {
+        const rel = getRelation(me.id, sdr.id);
+        if (m.kind === 'gift') { me.gold += m.amt; setRelation(me.id, sdr.id, rel + 14); toast(`+${m.amt}V & +14 Quan hệ với ${sdr.name}!`, '#4ade80'); }
+        else if (m.kind === 'alliance') { if (!me.allies.includes(sdr.id)) { me.allies.push(sdr.id); sdr.allies.push(me.id); } setRelation(me.id, sdr.id, rel + 15); toast(`🛡️ Đã ký liên minh với ${sdr.name}!`, '#4ade80'); }
+        else if (m.kind === 'aid') { if (me.gold >= m.amt) { me.gold -= m.amt; sdr.gold += m.amt; me.legacy += 10; setRelation(me.id, sdr.id, rel + 22); toast(`Đã viện trợ ${m.amt}V cho ${sdr.name}!`, '#4ade80'); } else toast('Không đủ Vàng!', '#f87171'); }
+        else if (m.kind === 'peace') { const w = findWar(me.id, sdr.id); if (w) makePeace(w.id, 'reparations', me.id); }
+        else if (m.kind === 'warning') { if (me.gold >= m.amt) { me.gold -= m.amt; sdr.gold += m.amt; setRelation(me.id, sdr.id, rel + 15); } }
+      }
+      SFX.coin(); updateInboxBadge(); updateTopHUD(); openInboxModal();
+    });
+    body.querySelectorAll('[data-inb-no]').forEach(btn => btn.onclick = () => {
+      const idx = diploInbox.findIndex(x => String(x.id) === btn.dataset.inbNo);
+      if (idx !== -1) diploInbox.splice(idx, 1);
+      updateInboxBadge(); openInboxModal();
+    });
+    body.querySelectorAll('[data-inb-chat]').forEach(btn => btn.onclick = () => {
+      const m = diploInbox.find(x => String(x.id) === btn.dataset.inbChat);
+      if (m) { closeEventModal(); openNegotiation(m.senderId); }
+    });
+    document.getElementById('event-modal').classList.remove('hidden');
+  }
+
+  document.getElementById('btn-inbox').addEventListener('click', openInboxModal);
 
   window.addEventListener('resize', resizeCanvas);
   window.onload = loadMap;
